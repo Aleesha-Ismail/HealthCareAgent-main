@@ -1,0 +1,10 @@
+pandas 
+tqdm 
+python-dotenv 
+sentence-transformers 
+qdrant-client
+streamlit
+qdrant-client
+sentence-transformers
+python-dotenv
+langchain-groq
