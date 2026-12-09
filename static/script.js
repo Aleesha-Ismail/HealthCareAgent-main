@@ -1,89 +1,92 @@
 const chatBox = document.getElementById("chat-box");
 const input = document.getElementById("message");
 
-input.addEventListener("keypress", function (e) {
-
-    if (e.key === "Enter") {
-
+input.addEventListener("keypress", function (event) {
+    if (event.key === "Enter") {
         sendMessage();
-
     }
-
 });
 
 
 function addMessage(text, type) {
-
     const div = document.createElement("div");
-
     div.className = "message " + type;
-
-    div.innerHTML = text;
-
+    div.textContent = text;
     chatBox.appendChild(div);
-
     chatBox.scrollTop = chatBox.scrollHeight;
-
     return div;
+}
 
+
+function addSources(container, sources) {
+    if (!Array.isArray(sources) || sources.length === 0) {
+        return;
+    }
+
+    const wrapper = document.createElement("div");
+    wrapper.className = "sources";
+    wrapper.appendChild(document.createElement("br"));
+
+    const title = document.createElement("b");
+    title.textContent = "Retrieved documents";
+    wrapper.appendChild(title);
+
+    sources.forEach(function (doc) {
+        wrapper.appendChild(document.createElement("hr"));
+
+        const fields = [
+            ["Disease", doc.focus_area],
+            ["Source", doc.source],
+            ["Similarity", Number(doc.score).toFixed(3)],
+        ];
+
+        fields.forEach(function (pair) {
+            const label = document.createElement("b");
+            label.textContent = pair[0] + ": ";
+            wrapper.appendChild(label);
+            wrapper.appendChild(document.createTextNode(String(pair[1] ?? "")));
+            wrapper.appendChild(document.createElement("br"));
+        });
+    });
+
+    container.appendChild(wrapper);
 }
 
 
 async function sendMessage() {
-
     const message = input.value.trim();
 
-    if (message === "") return;
+    if (message === "") {
+        return;
+    }
 
     addMessage(message, "user");
-
     input.value = "";
 
     const thinking = addMessage("Thinking...", "bot");
 
-    const response = await fetch("/chat", {
-
-        method: "POST",
-
-        headers: {
-            "Content-Type": "application/json"
-        },
-
-        body: JSON.stringify({
-            message: message
-        })
-
-    });
-
-    const data = await response.json();
-
-    let html = `${data.answer}`;
-
-    if (data.sources.length) {
-
-        html += "<div class='sources'><br><b>Retrieved Documents</b><br>";
-
-        data.sources.forEach(doc => {
-
-            html += `
-            <hr>
-
-            <b>Disease:</b> ${doc.focus_area}<br>
-
-            <b>Source:</b> ${doc.source}<br>
-
-            <b>Similarity:</b> ${doc.score.toFixed(3)}
-
-            `;
-
+    try {
+        const response = await fetch("/chat", {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json"
+            },
+            body: JSON.stringify({ message: message })
         });
 
-        html += "</div>";
+        if (!response.ok) {
+            const detail = await response.json().catch(function () {
+                return {};
+            });
+            throw new Error(detail.detail || "Request failed (" + response.status + ")");
+        }
 
+        const data = await response.json();
+        thinking.textContent = data.answer;
+        addSources(thinking, data.sources);
+    } catch (error) {
+        thinking.textContent = "Sorry, something went wrong: " + error.message;
     }
 
-    thinking.innerHTML = html;
-
     chatBox.scrollTop = chatBox.scrollHeight;
-
 }

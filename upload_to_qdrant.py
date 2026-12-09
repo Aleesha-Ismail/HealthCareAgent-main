@@ -1,132 +1,131 @@
+import argparse
 import os
 import uuid
 
 import pandas as pd
 from dotenv import load_dotenv
+from qdrant_client import QdrantClient
+from qdrant_client.http.models import Distance, PointStruct, VectorParams
+from sentence_transformers import SentenceTransformer
 from tqdm import tqdm
 
-from sentence_transformers import SentenceTransformer
+from services import require_env
 
-from qdrant_client import QdrantClient
-from qdrant_client.http.models import (
-    Distance,
-    VectorParams,
-    PointStruct,
-)
-
-
-# ----------------------------
-# Load Environment Variables
-# ----------------------------
 load_dotenv()
 
-QDRANT_API_KEY = os.getenv("qdrant_cluster_api_key")
-QDRANT_ENDPOINT = os.getenv("qdrant_cluster_endpoint")
-QDRANT_CLUSTER_ID = os.getenv("qdrant_cluster_id")  # optional
-
-COLLECTION_NAME = "medquad"
-
-
-# ----------------------------
-# Initialize Qdrant Client
-# ----------------------------
-client = QdrantClient(
-    url=QDRANT_ENDPOINT,
-    api_key=QDRANT_API_KEY,
-)
+DEFAULT_COLLECTION = os.getenv("QDRANT_COLLECTION", "medquad")
+EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "sentence-transformers/all-MiniLM-L6-v2")
+DEFAULT_BATCH_SIZE = 256
+REQUIRED_COLUMNS = {"question", "answer", "source", "focus_area"}
 
 
-# ----------------------------
-# Embedding Model
-# ----------------------------
-model = SentenceTransformer("sentence-transformers/all-MiniLM-L6-v2")
-
-VECTOR_SIZE = model.get_sentence_embedding_dimension()
+def point_id(row) -> str:
+    """Deterministic ID so re-running the upload updates rows instead of duplicating them."""
+    key = f"{row.question}\n{row.source}\n{row.focus_area}"
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, key))
 
 
-# ----------------------------
-# Create Collection
-# ----------------------------
-collections = client.get_collections().collections
-existing = [c.name for c in collections]
-
-if COLLECTION_NAME not in existing:
-    client.create_collection(
-        collection_name=COLLECTION_NAME,
-        vectors_config=VectorParams(
-            size=VECTOR_SIZE,
-            distance=Distance.COSINE,
-        ),
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Embed the MedQuAD CSV and upload it to a Qdrant collection."
     )
-    print(f"Created collection: {COLLECTION_NAME}")
-else:
-    print(f"Collection '{COLLECTION_NAME}' already exists.")
-
-
-# ----------------------------
-# Load Dataset
-# ----------------------------
-df = pd.read_csv("medquad.csv")
-
-print(f"Loaded {len(df)} rows")
-
-
-# Fill missing values
-df = df.fillna("")
-
-
-# ----------------------------
-# Upload in Batches
-# ----------------------------
-BATCH_SIZE = 256
-
-for start in tqdm(range(0, len(df), BATCH_SIZE)):
-
-    batch = df.iloc[start:start + BATCH_SIZE]
-
-    texts = [
-        f"Question: {row.question}\nAnswer: {row.answer}"
-        for row in batch.itertuples(index=False)
-    ]
-
-    embeddings = model.encode(
-        texts,
-        show_progress_bar=False,
-        convert_to_numpy=True,
-        normalize_embeddings=True,
+    parser.add_argument("--csv", default="medquad.csv", help="Path to the MedQuAD CSV.")
+    parser.add_argument("--collection", default=DEFAULT_COLLECTION)
+    parser.add_argument("--batch-size", type=int, default=DEFAULT_BATCH_SIZE)
+    parser.add_argument(
+        "--recreate",
+        action="store_true",
+        help="Delete the collection before uploading (recommended after changing the embedding model).",
     )
+    return parser.parse_args()
 
-    points = []
 
-    for row, embedding in zip(batch.itertuples(index=False), embeddings):
+def ensure_collection(client: QdrantClient, name: str, vector_size: int, recreate: bool) -> None:
+    existing = {collection.name for collection in client.get_collections().collections}
 
-        payload = {
-            "question": row.question,
-            "answer": row.answer,
-            "source": row.source,
-            "focus_area": row.focus_area,
-        }
+    if recreate and name in existing:
+        client.delete_collection(name)
+        existing.discard(name)
+        print(f"Deleted collection: {name}")
 
-        points.append(
-            PointStruct(
-                id=str(uuid.uuid4()),
-                vector=embedding.tolist(),
-                payload=payload,
-            )
+    if name not in existing:
+        client.create_collection(
+            collection_name=name,
+            vectors_config=VectorParams(size=vector_size, distance=Distance.COSINE),
+        )
+        print(f"Created collection: {name}")
+    else:
+        print(f"Collection '{name}' already exists; upserting with deterministic IDs.")
+
+
+def main() -> None:
+    args = parse_args()
+
+    if not os.path.exists(args.csv):
+        raise SystemExit(
+            f"Dataset not found: {args.csv}\n"
+            "Place the MedQuAD CSV next to this script or pass --csv /path/to/medquad.csv."
         )
 
-    client.upsert(
-        collection_name=COLLECTION_NAME,
-        points=points,
-        wait=True,
+    client = QdrantClient(
+        url=require_env("qdrant_cluster_endpoint"),
+        api_key=require_env("qdrant_cluster_api_key"),
     )
 
-print("\nUpload completed successfully!")
+    model = SentenceTransformer(EMBEDDING_MODEL)
+    vector_size = model.get_sentence_embedding_dimension()
 
-info = client.get_collection(COLLECTION_NAME)
+    ensure_collection(client, args.collection, vector_size, args.recreate)
 
-print("\nCollection Information")
-print("----------------------")
-print(f"Collection : {COLLECTION_NAME}")
-print(f"Vectors    : {info.points_count}")
-print(f"Dimension  : {VECTOR_SIZE}")
+    dataframe = pd.read_csv(args.csv).fillna("")
+
+    missing = REQUIRED_COLUMNS - set(dataframe.columns)
+    if missing:
+        raise SystemExit(f"CSV is missing required columns: {', '.join(sorted(missing))}")
+
+    print(f"Loaded {len(dataframe)} rows from {args.csv}")
+
+    for start in tqdm(range(0, len(dataframe), args.batch_size)):
+        batch = dataframe.iloc[start : start + args.batch_size]
+        rows = list(batch.itertuples(index=False))
+
+        texts = [
+            f"Question: {row.question}\nAnswer: {row.answer}"
+            for row in rows
+        ]
+
+        embeddings = model.encode(
+            texts,
+            show_progress_bar=False,
+            convert_to_numpy=True,
+            normalize_embeddings=True,
+        )
+
+        points = [
+            PointStruct(
+                id=point_id(row),
+                vector=embedding.tolist(),
+                payload={
+                    "question": row.question,
+                    "answer": row.answer,
+                    "source": row.source,
+                    "focus_area": row.focus_area,
+                },
+            )
+            for row, embedding in zip(rows, embeddings)
+        ]
+
+        client.upsert(collection_name=args.collection, points=points, wait=True)
+
+    info = client.get_collection(args.collection)
+
+    print("\nUpload completed successfully!")
+    print("Collection Information")
+    print("----------------------")
+    print(f"Collection : {args.collection}")
+    print(f"Vectors    : {info.points_count}")
+    print(f"Dimension  : {vector_size}")
+
+
+if __name__ == "__main__":
+    main()
